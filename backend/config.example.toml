@@ -1,0 +1,31 @@
+# 澜森特设备监控系统 — 后端配置模板
+# 复制为 config.toml 后按需修改；config.toml 已被 .gitignore 排除，不会入库
+
+[server]
+bind = "0.0.0.0:8080"
+
+[database]
+url = "mysql://root:root@127.0.0.1:3306/lst_monitor"
+
+[jwt]
+# 生产必改：≥32 位强随机串（更换后所有登录态失效）
+secret = "lst-monitor-jwt-secret-change-me"
+ttl_hours = 2
+
+[crypto]
+# 生产必改：SSH 凭据与 AI API Key 的加密主密钥（⚠️ 更换将导致已存凭据无法解密，需重新录入）
+master_key = "lst-monitor-master-key-change-me"
+
+[ssh]
+connect_timeout_secs = 8
+keepalive_secs = 30
+reconnect_max = 5
+
+[monitor]
+interval_secs = 3
+history_max = 1200
+
+[ai]
+approval_timeout_secs = 300
+max_output_bytes = 8192
+bypass_limit = 3

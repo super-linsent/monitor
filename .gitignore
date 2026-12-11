@@ -1,0 +1,41 @@
+# ===== Rust 后端编译产物 =====
+backend/target/
+backend/**/*.pdb
+backend/**/*.exe
+
+# ===== 前端构建产物与依赖 =====
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# ===== 日志与运行时输出 =====
+*.log
+logs/
+backend/out.log
+backend/err.log
+
+# ===== 本地运行配置（含密钥，不入库；用 config.example.toml 作模板）=====
+backend/config.toml
+
+# 构建工具链配置（含本机绝对路径，不入库；用 .cargo/config.example.toml 作模板）
+backend/.cargo/config.toml
+
+# ===== 环境与本地工具产物 =====
+.env
+.env.*
+*.local
+
+# ===== IDE / 编辑器 =====
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ===== 操作系统杂项 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== WorkBuddy 本地工作区数据 =====
+.workbuddy/
