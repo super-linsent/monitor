@@ -16,9 +16,31 @@ export const deleteUser = (id: number) => http.delete(`/users/${id}`)
 export const resetPassword = (id: number, password: string) =>
   http.put(`/users/${id}/password`, { password })
 export const listRoles = () => http.get('/roles')
+export const createRole = (data: any) => http.post('/roles', data)
+export const updateRole = (id: number, data: any) => http.put(`/roles/${id}`, data)
+export const deleteRole = (id: number) => http.delete(`/roles/${id}`)
 export const permissionTree = () => http.get('/permissions/tree')
 export const assignRolePerms = (roleId: number, ids: number[]) =>
   http.put(`/roles/${roleId}/permissions`, { permission_ids: ids })
+
+/** 菜单管理（后门，仅 admin 角色可用） */
+export const listBackMenus = () => http.get('/back/menus')
+export const listBackMenuParents = () => http.get('/back/menus/parents')
+export const createBackMenu = (data: any) => http.post('/back/menus', data)
+export const updateBackMenu = (id: number, data: any) => http.put(`/back/menus/${id}`, data)
+export const deleteBackMenu = (id: number) => http.delete(`/back/menus/${id}`)
+export const setBackMenuStatus = (id: number, status: number) =>
+  http.put(`/back/menus/${id}/status`, { status })
+export const moveBackMenu = (id: number, direction: 'up' | 'down') =>
+  http.put(`/back/menus/${id}/move`, { direction })
+export const batchBackMenuStatus = (ids: number[], status: number) =>
+  http.put('/back/menus/status/batch', { ids, status })
+
+/** 外观设置（站点名称 / 登录页标题 / 主题配色） */
+export const getPublicSettings = () => http.get('/settings/public')
+export const getSettings = () => http.get('/back/settings')
+export const saveSettings = (settings: Record<string, string>) =>
+  http.put('/back/settings', { settings })
 
 /** 设备 */
 export const listDevices = (params?: any) => http.get('/devices', { params })
@@ -32,6 +54,11 @@ export const setOsType = (id: number, os_type: string) =>
 export const setProbePorts = (id: number, ports: number[]) =>
   http.put(`/devices/${id}/ports`, { ports })
 export const getProbePorts = (id: number) => http.get(`/devices/${id}/ports`)
+/** SNMP OID 模板 */
+export const listSnmpTemplates = () => http.get('/snmp-templates')
+export const createSnmpTemplate = (data: any) => http.post('/snmp-templates', data)
+export const updateSnmpTemplate = (id: number, data: any) => http.put(`/snmp-templates/${id}`, data)
+export const deleteSnmpTemplate = (id: number) => http.delete(`/snmp-templates/${id}`)
 export const metricsHistory = (id: number, seconds: number) =>
   http.get(`/devices/${id}/metrics/history`, { params: { seconds } })
 

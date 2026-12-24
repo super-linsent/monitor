@@ -37,6 +37,30 @@ pub struct DeviceInput {
     /// SNMP community（只写不读；None/空 = 保持不变）
     #[serde(default)]
     pub snmp_community: Option<String>,
+    /// 关联 SNMP 模板 ID（空/null = 自动匹配）
+    #[serde(default)]
+    pub snmp_template_id: Option<i64>,
+    /// SNMP 版本：v2c（默认）| v3
+    #[serde(default)]
+    pub snmp_version: Option<String>,
+    /// SNMP v3 用户名
+    #[serde(default)]
+    pub snmp_v3_username: Option<String>,
+    /// SNMP v3 安全级别：noAuthNoPriv | authNoPriv | authPriv
+    #[serde(default)]
+    pub snmp_v3_level: Option<String>,
+    /// SNMP v3 认证协议：MD5 | SHA1 | SHA224 | SHA256 | SHA384 | SHA512
+    #[serde(default)]
+    pub snmp_v3_auth_protocol: Option<String>,
+    /// SNMP v3 认证密码（只写不读；空 = 保持不变）
+    #[serde(default)]
+    pub snmp_v3_auth_password: Option<String>,
+    /// SNMP v3 加密协议：DES | AES128 | AES192 | AES256
+    #[serde(default)]
+    pub snmp_v3_priv_protocol: Option<String>,
+    /// SNMP v3 加密密码（只写不读；空 = 保持不变）
+    #[serde(default)]
+    pub snmp_v3_priv_password: Option<String>,
 }
 
 fn default_ssh_port() -> i32 { 22 }
@@ -61,6 +85,15 @@ pub struct DeviceRow {
     pub collect_mode: String,
     pub snmp_port: i32,
     pub has_snmp: bool,
+    pub snmp_template_id: Option<i64>,
+    pub snmp_template_key: Option<String>,
+    pub snmp_version: String,
+    pub snmp_v3_username: Option<String>,
+    pub snmp_v3_level: Option<String>,
+    pub snmp_v3_auth_protocol: Option<String>,
+    pub snmp_v3_priv_protocol: Option<String>,
+    pub has_snmp_v3_auth_password: bool,
+    pub has_snmp_v3_priv_password: bool,
 }
 
 /// DM-01 设备列表（筛选/搜索）
@@ -71,8 +104,10 @@ pub async fn list(
 ) -> AppResult<Json<serde_json::Value>> {
     auth.require_perm(&state, "device:view").await?;
     let rows = sqlx::query(
-        "SELECT d.*, c.id AS cid, c.username AS cuser FROM device d \
+        "SELECT d.*, c.id AS cid, c.username AS cuser, t.template_key AS snmp_template_key \
+         FROM device d \
          LEFT JOIN device_credential c ON c.device_id = d.id \
+         LEFT JOIN snmp_template t ON t.id = d.snmp_template_id \
          ORDER BY d.id DESC",
     )
     .fetch_all(&state.pool)
@@ -121,7 +156,60 @@ fn to_device_row(r: &sqlx::mysql::MySqlRow) -> DeviceRow {
         collect_mode: r.get("collect_mode"),
         snmp_port: r.get("snmp_port"),
         has_snmp: r.try_get::<Vec<u8>, _>("snmp_community_enc").map(|v| !v.is_empty()).unwrap_or(false),
+        snmp_template_id: r.try_get("snmp_template_id").ok(),
+        snmp_template_key: r.try_get("snmp_template_key").ok(),
+        snmp_version: r.try_get::<String, _>("snmp_version").unwrap_or_else(|_| "v2c".into()),
+        snmp_v3_username: r.try_get("snmp_v3_username").ok(),
+        snmp_v3_level: r.try_get("snmp_v3_level").ok(),
+        snmp_v3_auth_protocol: r.try_get("snmp_v3_auth_protocol").ok(),
+        snmp_v3_priv_protocol: r.try_get("snmp_v3_priv_protocol").ok(),
+        has_snmp_v3_auth_password: r.try_get::<Vec<u8>, _>("snmp_v3_auth_pass_enc").map(|v| !v.is_empty()).unwrap_or(false),
+        has_snmp_v3_priv_password: r.try_get::<Vec<u8>, _>("snmp_v3_priv_pass_enc").map(|v| !v.is_empty()).unwrap_or(false),
     }
+}
+
+/// 规范化并校验设备 SNMP 配置（v2c / v3 字段）→ 返回写入值
+struct SnmpFields {
+    version: String,
+    v3_username: Option<String>,
+    v3_level: Option<String>,
+    v3_auth_protocol: Option<String>,
+    v3_priv_protocol: Option<String>,
+}
+
+fn normalize_snmp_version(input: &DeviceInput) -> Result<SnmpFields, AppError> {
+    let v = input.snmp_version.as_deref().unwrap_or("v2c").trim().to_lowercase();
+    if v != "v2c" && v != "v3" {
+        return Err(AppError::bad("SNMP 版本无效（v2c | v3）"));
+    }
+    if v == "v2c" {
+        return Ok(SnmpFields { version: v, v3_username: None, v3_level: None, v3_auth_protocol: None, v3_priv_protocol: None });
+    }
+    let username = input.snmp_v3_username.as_deref().unwrap_or("").trim().to_string();
+    if username.is_empty() || username.len() > 64 {
+        return Err(AppError::bad("SNMP v3 用户名不能为空且不超过 64 字符"));
+    }
+    let level = input.snmp_v3_level.as_deref().unwrap_or("authNoPriv").trim();
+    let level = crate::snmp::V3Level::parse(level)
+        .ok_or_else(|| AppError::bad("SNMP v3 安全级别无效（noAuthNoPriv | authNoPriv | authPriv）"))?;
+    let auth_protocol = crate::snmp::canonical_auth_protocol(
+        input.snmp_v3_auth_protocol.as_deref().unwrap_or("SHA256"),
+    ).ok_or_else(|| AppError::bad("SNMP v3 认证协议无效（MD5 | SHA1 | SHA224 | SHA256 | SHA384 | SHA512）"))?;
+    let priv_protocol = crate::snmp::canonical_priv_protocol(
+        input.snmp_v3_priv_protocol.as_deref().unwrap_or("AES128"),
+    ).ok_or_else(|| AppError::bad("SNMP v3 加密协议无效（DES | AES128 | AES192 | AES256）"))?;
+    Ok(SnmpFields {
+        version: v,
+        v3_username: Some(username),
+        v3_level: Some(level.as_str().to_string()),
+        v3_auth_protocol: Some(auth_protocol.to_string()),
+        v3_priv_protocol: Some(priv_protocol.to_string()),
+    })
+}
+
+fn enc_opt(state: &AppState, v: &Option<String>) -> Option<Vec<u8>> {
+    v.as_deref().filter(|s| !s.is_empty())
+        .map(|p| crypto::encrypt(&state.cfg.crypto.master_key, p.as_bytes()))
 }
 
 /// DM-02 新增设备
@@ -139,9 +227,23 @@ pub async fn create(
     }
     let comm_enc = input.snmp_community.as_deref().filter(|s| !s.is_empty())
         .map(|c| crypto::encrypt(&state.cfg.crypto.master_key, c.as_bytes()));
+    let snmp = normalize_snmp_version(&input)?;
+    let v3_auth_enc = enc_opt(&state, &input.snmp_v3_auth_password);
+    let v3_priv_enc = enc_opt(&state, &input.snmp_v3_priv_password);
+    let level = snmp.v3_level.as_deref().unwrap_or("noAuthNoPriv");
+    if snmp.version == "v3" {
+        if level != "noAuthNoPriv" && v3_auth_enc.is_none() {
+            return Err(AppError::bad("SNMP v3 认证密码不能为空"));
+        }
+        if level == "authPriv" && v3_priv_enc.is_none() {
+            return Err(AppError::bad("SNMP v3 加密密码不能为空"));
+        }
+    }
     let res = sqlx::query(
-        "INSERT INTO device (name, host, ssh_port, group_name, tags, remark, collect_mode, snmp_port, snmp_community_enc, created_by) \
-         VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO device (name, host, ssh_port, group_name, tags, remark, collect_mode, snmp_port, snmp_community_enc, snmp_template_id, \
+                           snmp_version, snmp_v3_username, snmp_v3_level, snmp_v3_auth_protocol, snmp_v3_auth_pass_enc, \
+                           snmp_v3_priv_protocol, snmp_v3_priv_pass_enc, created_by) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(input.name.trim())
     .bind(input.host.trim())
@@ -152,6 +254,14 @@ pub async fn create(
     .bind(&input.collect_mode)
     .bind(input.snmp_port)
     .bind(comm_enc)
+    .bind(input.snmp_template_id)
+    .bind(&snmp.version)
+    .bind(&snmp.v3_username)
+    .bind(&snmp.v3_level)
+    .bind(&snmp.v3_auth_protocol)
+    .bind(v3_auth_enc)
+    .bind(&snmp.v3_priv_protocol)
+    .bind(v3_priv_enc)
     .bind(auth.claims.sub)
     .execute(&state.pool)
     .await?;
@@ -172,8 +282,10 @@ pub async fn update(
     if !["ssh", "snmp"].contains(&input.collect_mode.as_str()) {
         return Err(AppError::bad("采集方式无效（ssh | snmp）"));
     }
+    let snmp = normalize_snmp_version(&input)?;
     let res = sqlx::query(
-        "UPDATE device SET name=?, host=?, ssh_port=?, group_name=?, tags=?, remark=?, collect_mode=?, snmp_port=? WHERE id=?",
+        "UPDATE device SET name=?, host=?, ssh_port=?, group_name=?, tags=?, remark=?, collect_mode=?, snmp_port=?, snmp_template_id=?, \
+                    snmp_version=?, snmp_v3_username=?, snmp_v3_level=?, snmp_v3_auth_protocol=?, snmp_v3_priv_protocol=? WHERE id=?",
     )
     .bind(input.name.trim())
     .bind(input.host.trim())
@@ -183,6 +295,12 @@ pub async fn update(
     .bind(&input.remark)
     .bind(&input.collect_mode)
     .bind(input.snmp_port)
+    .bind(input.snmp_template_id)
+    .bind(&snmp.version)
+    .bind(&snmp.v3_username)
+    .bind(&snmp.v3_level)
+    .bind(&snmp.v3_auth_protocol)
+    .bind(&snmp.v3_priv_protocol)
     .bind(id)
     .execute(&state.pool)
     .await?;
@@ -197,8 +315,24 @@ pub async fn update(
             .execute(&state.pool)
             .await?;
     }
+    // v3 密码：仅提供且非空时覆盖（留空保持原值）
+    let v3_auth_enc = enc_opt(&state, &input.snmp_v3_auth_password);
+    let v3_priv_enc = enc_opt(&state, &input.snmp_v3_priv_password);
+    if v3_auth_enc.is_some() || v3_priv_enc.is_some() {
+        sqlx::query(
+            "UPDATE device SET snmp_v3_auth_pass_enc=COALESCE(?, snmp_v3_auth_pass_enc), \
+                               snmp_v3_priv_pass_enc=COALESCE(?, snmp_v3_priv_pass_enc) WHERE id=?",
+        )
+        .bind(v3_auth_enc)
+        .bind(v3_priv_enc)
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    }
     // 主机地址变化时使缓存连接失效
     state.ssh.invalidate(id).await;
+    // 模板/community 可能变化：清空 SNMP 模板自动匹配缓存，下次轮询重新匹配
+    state.snmp_template_cache.invalidate(id);
     audit::log(&state, Some(auth.claims.sub), &auth.claims.username, Some(id), None,
         "device.update", &input.name, serde_json::json!({}), "ok").await;
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -218,6 +352,7 @@ pub async fn delete(
     sqlx::query("DELETE FROM device WHERE id=?").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
     state.ssh.invalidate(id).await;
+    state.snmp_template_cache.invalidate(id);
     audit::log(&state, Some(auth.claims.sub), &auth.claims.username, Some(id), None,
         "device.delete", "", serde_json::json!({"cascade": ["credential","probe_port","ip_config"]}), "ok").await;
     Ok(Json(serde_json::json!({ "ok": true })))

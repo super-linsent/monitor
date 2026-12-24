@@ -7,9 +7,11 @@ import * as Icons from '@element-plus/icons-vue'
 import App from './App.vue'
 import router from './router'
 import { perm } from './directives/perm'
+import { useSettingsStore } from './stores/settings'
 
 const app = createApp(App)
-app.use(createPinia())
+const pinia = createPinia()
+app.use(pinia)
 app.use(router)
 app.use(ElementPlus, { locale: zhCn })
 // 全局注册图标
@@ -18,4 +20,9 @@ for (const [name, comp] of Object.entries(Icons)) {
 }
 // 按钮级权限指令
 app.directive('perm', perm)
-app.mount('#app')
+
+// 启动前拉取外观设置（站点名称 / 主题色），失败则使用默认值
+const settings = useSettingsStore(pinia)
+settings.load().finally(() => {
+  app.mount('#app')
+})

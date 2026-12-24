@@ -64,10 +64,13 @@ impl Collector {
             }
         }
 
-        // SNMP 采集设备（标准 MIB 轮询，无需 SSH 凭据与 Linux 限定）
+        // SNMP 采集设备（按 OID 模板轮询：显式关联模板或用 sysObjectID 自动匹配）
         let snmp_rows = sqlx::query(
-            "SELECT id, host, snmp_port, snmp_community_enc FROM device \
-             WHERE collect_mode = 'snmp' AND snmp_community_enc IS NOT NULL LIMIT 200",
+            "SELECT id, host, snmp_port, snmp_version, snmp_community_enc, snmp_template_id, \
+                    snmp_v3_username, snmp_v3_level, snmp_v3_auth_protocol, snmp_v3_auth_pass_enc, \
+                    snmp_v3_priv_protocol, snmp_v3_priv_pass_enc \
+             FROM device \
+             WHERE collect_mode = 'snmp' AND (snmp_community_enc IS NOT NULL OR snmp_v3_username IS NOT NULL) LIMIT 200",
         )
         .fetch_all(&self.state.pool)
         .await?;
@@ -88,14 +91,70 @@ impl Collector {
         let device_id: i64 = row.get("id");
         let host: String = row.get("host");
         let port: i32 = row.get("snmp_port");
-        let comm_enc: Vec<u8> = row.get("snmp_community_enc");
-        let community = crate::crypto::decrypt(&self.state.cfg.crypto.master_key, &comm_enc)?;
+        let template_id: Option<i64> = row.try_get("snmp_template_id").ok();
+        let snmp_cfg = crate::snmp::DeviceSnmpRow::from_row(row);
+        let auth = snmp_cfg.to_auth(&self.state.cfg.crypto.master_key)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let snmp_port = port.max(1).min(65535) as u16;
+
+        // 解析应使用的模板（显式关联优先，否则自动匹配并缓存）
+        let tpl = crate::snmp_repo::resolve_device_template(
+            self.state.clone(), device_id, &host, snmp_port, &auth, template_id,
+        ).await?;
 
         let prev = self.if_snaps.get(&device_id).map(|s| *s);
-        let fut = crate::snmp::poll_sample(&host, port.max(1).min(65535) as u16, &community, prev);
-        let (sample, cur) =
-            tokio::time::timeout(Duration::from_secs(15), fut).await??;
-        self.if_snaps.insert(device_id, cur);
+        let fut = crate::snmp_template::poll_with_template(&host, snmp_port, &auth, &tpl);
+        let r = tokio::time::timeout(Duration::from_secs(15), fut).await??;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (rx_kbps, tx_kbps) = if let (Some(p), Some(in_o), Some(out_o)) =
+            (prev, r.net_in_octets, r.net_out_octets)
+        {
+            let cur = crate::snmp::IfSnapshot { in_octets: in_o as u64, out_octets: out_o as u64, ts_ms: now_ms };
+            if p.ts_ms > 0 && cur.ts_ms > p.ts_ms {
+                let dt_ms = (cur.ts_ms - p.ts_ms) as f64;
+                let d_in = cur.in_octets.saturating_sub(p.in_octets) as f64;
+                let d_out = cur.out_octets.saturating_sub(p.out_octets) as f64;
+                self.if_snaps.insert(device_id, cur);
+                (d_in * 8.0 / dt_ms, d_out * 8.0 / dt_ms)
+            } else {
+                self.if_snaps.insert(device_id, cur);
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let mut unsupported: Vec<String> = Vec::new();
+        if r.cpu_percent.is_none() { unsupported.push("cpu".into()); }
+        if r.mem_total_mb.is_none() && r.mem_used_mb.is_none() { unsupported.push("memory".into()); }
+        if r.load1.is_none() { unsupported.push("load".into()); }
+        if r.disk_items.is_empty() { unsupported.push("disk".into()); }
+        if r.net_in_octets.is_none() { unsupported.push("net".into()); }
+        if r.uptime_secs.is_none() { unsupported.push("uptime".into()); }
+
+        let sample = Sample {
+            ts: now_ms,
+            cpu_percent: r.cpu_percent.unwrap_or(0.0),
+            mem_used_mb: r.mem_used_mb.unwrap_or(0.0),
+            mem_total_mb: r.mem_total_mb.unwrap_or(0.0),
+            swap_used_mb: r.swap_used_mb.unwrap_or(0.0),
+            swap_total_mb: r.swap_total_mb.unwrap_or(0.0),
+            load1: r.load1.unwrap_or(0.0),
+            load5: r.load5.unwrap_or(0.0),
+            load15: r.load15.unwrap_or(0.0),
+            rx_kbps,
+            tx_kbps,
+            disk_usage: r.disk_items.iter().map(|d| DiskUsage {
+                mount: d.mount.clone(),
+                total_mb: d.total_mb,
+                used_mb: d.used_mb,
+                percent: if d.total_mb > 0.0 { d.used_mb / d.total_mb * 100.0 } else { 0.0 },
+            }).collect(),
+            uptime_secs: r.uptime_secs.unwrap_or(0),
+            os_pretty: r.os_pretty.unwrap_or_default(),
+            unsupported,
+        };
         self.state.history.push(device_id, sample.clone());
         let _ = self.state.metrics_tx.send(
             json!({ "type": "metrics", "device_id": device_id, "sample": sample }).to_string(),
@@ -253,6 +312,7 @@ pub fn parse_sample(out: &str, prev: &ProcSnapshot) -> Option<(Sample, ProcSnaps
         }).collect(),
         uptime_secs,
         os_pretty,
+        unsupported: Vec::new(),
     };
     let next = ProcSnapshot { cpu_total, cpu_idle, rx, tx };
     Some((sample, next))

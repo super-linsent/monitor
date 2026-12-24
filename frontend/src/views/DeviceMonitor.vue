@@ -4,6 +4,12 @@
       <el-button @click="$router.push('/dashboard')">← 返回</el-button>
       <h3 style="margin:0">设备实时监控{{ device ? ` - ${device.name} (${device.host})` : '' }}</h3>
       <el-tag :type="deviceStatusTag(device?.status)" effect="dark">{{ deviceStatusLabel(device?.status) }}</el-tag>
+      <el-tag v-if="device?.collect_mode === 'snmp'" type="info" size="small">
+        SNMP {{ device?.snmp_version === 'v3' ? 'v3' : 'v2c' }}
+      </el-tag>
+      <el-tag v-if="device?.collect_mode === 'snmp' && device?.snmp_template_key" type="warning" size="small">
+        SNMP 模板: {{ device.snmp_template_key }}
+      </el-tag>
       <span style="flex:1" />
       <span>刷新间隔:</span>
       <el-select v-model="intervalSecs" style="width:100px" @change="reconnectMetrics">
@@ -49,7 +55,8 @@
       <el-col :span="8">
         <el-card shadow="never">
           <template #header>磁盘使用率（按挂载点）</template>
-          <el-table :data="diskRows" size="small">
+          <el-empty v-if="diskUnsupported || !diskRows.length" :description="diskUnsupported ? '当前模板未采集磁盘分区' : '暂无磁盘数据'" :image-size="60" />
+          <el-table v-else :data="diskRows" size="small">
             <el-table-column prop="mount" label="挂载点" width="150" />
             <el-table-column label="已用 / 总量">
               <template #default="{ row }">{{ fmtMb(row.used_mb) }} / {{ fmtMb(row.total_mb) }}</template>
@@ -169,15 +176,22 @@ const uptimeText = (secs: number) => {
 
 const last = computed<Sample | null>(() => samples.value[samples.value.length - 1] || null)
 const diskRows = computed(() => last.value?.disk_usage || [])
+const diskUnsupported = computed(() => (last.value?.unsupported || []).includes('disk'))
 
 const cards = computed(() => {
   const s = last.value
   if (!s) return []
+  const uns = s.unsupported || []
+  const noCpu = uns.includes('cpu'), noMem = uns.includes('memory'), noLoad = uns.includes('load'),
+    noDisk = uns.includes('disk'), noNet = uns.includes('net'), noUp = uns.includes('uptime')
   return [
-    { label: 'CPU 使用率', value: `${s.cpu_percent.toFixed(1)}%`, percent: +s.cpu_percent.toFixed(1), color: '#409eff', sub: `负载 ${s.load1.toFixed(2)} / ${s.load5.toFixed(2)} / ${s.load15.toFixed(2)}` },
-    { label: '内存使用率', value: `${fmtMb(s.mem_used_mb)} / ${fmtMb(s.mem_total_mb)}`, percent: s.mem_total_mb ? +(s.mem_used_mb / s.mem_total_mb * 100).toFixed(1) : 0, color: '#67c23a', sub: `Swap ${fmtMb(s.swap_used_mb)} / ${fmtMb(s.swap_total_mb)}` },
-    { label: '网络吞吐', value: `↓${s.rx_kbps.toFixed(0)} kbps ↑${s.tx_kbps.toFixed(0)} kbps`, sub: '' },
-    { label: '运行时长', value: uptimeText(s.uptime_secs), sub: s.os_pretty }
+    { label: 'CPU 使用率', value: noCpu ? '—' : `${s.cpu_percent.toFixed(1)}%`, percent: noCpu ? undefined : +s.cpu_percent.toFixed(1), color: '#409eff',
+      sub: noCpu ? '当前模板未采集 CPU' : (noLoad ? '负载 —' : `负载 ${s.load1.toFixed(2)} / ${s.load5.toFixed(2)} / ${s.load15.toFixed(2)}`) },
+    { label: '内存使用率', value: noMem ? '—' : `${fmtMb(s.mem_used_mb)} / ${fmtMb(s.mem_total_mb)}`,
+      percent: noMem || !s.mem_total_mb ? undefined : +(s.mem_used_mb / s.mem_total_mb * 100).toFixed(1), color: '#67c23a',
+      sub: noMem ? '当前模板未采集内存' : `Swap ${fmtMb(s.swap_used_mb)} / ${fmtMb(s.swap_total_mb)}` },
+    { label: '网络吞吐', value: noNet ? '—' : `↓${s.rx_kbps.toFixed(0)} kbps ↑${s.tx_kbps.toFixed(0)} kbps`, sub: noNet ? '当前模板未采集网卡' : '' },
+    { label: '运行时长', value: noUp ? '—' : uptimeText(s.uptime_secs), sub: s.os_pretty }
   ]
 })
 

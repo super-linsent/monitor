@@ -20,6 +20,7 @@ export interface Sample {
   disk_usage: DiskUsage[]
   uptime_secs: number
   os_pretty: string
+  unsupported?: string[]
 }
 
 export interface IfaceInfo {

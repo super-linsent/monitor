@@ -67,16 +67,50 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
-    /// 校验按钮级权限码：查 sys_role_permission
+    /// 是否为管理员角色
+    pub fn is_admin(&self) -> bool {
+        self.claims.roles.iter().any(|r| r == "admin")
+    }
+
+    /// 仅管理员可访问（菜单管理后门等）
+    pub fn require_admin(&self) -> AppResult<()> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden("仅管理员角色可访问".into()))
+        }
+    }
+
+    /// 校验按钮级权限码：查 sys_role_permission，且该权限当前生效（自身及父链均未隐藏）
     pub async fn require_perm(&self, state: &AppState, perm: &str) -> AppResult<()> {
         if self.claims.roles.iter().any(|r| r == "admin") {
-            return Ok(());
+            // 管理员仍需遵守菜单管理中的隐藏：隐藏的权限码不再生效
+            let row = sqlx::query_scalar::<_, i64>(
+                "WITH RECURSIVE valid AS ( \
+                    SELECT id FROM sys_permission WHERE parent_id=0 AND status=1 \
+                    UNION ALL \
+                    SELECT p.id FROM sys_permission p JOIN valid v ON p.parent_id=v.id WHERE p.status=1 \
+                 ) SELECT COUNT(*) FROM sys_permission p JOIN valid v ON v.id = p.id WHERE p.code = ?",
+            )
+            .bind(perm)
+            .fetch_one(&state.pool)
+            .await?;
+            return if row > 0 {
+                Ok(())
+            } else {
+                Err(AppError::Forbidden(format!("权限已在菜单管理中隐藏或删除: {perm}")))
+            };
         }
         let row = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM sys_user_role ur \
+            "WITH RECURSIVE valid AS ( \
+                SELECT id FROM sys_permission WHERE parent_id=0 AND status=1 \
+                UNION ALL \
+                SELECT p.id FROM sys_permission p JOIN valid v ON p.parent_id=v.id WHERE p.status=1 \
+             ) SELECT COUNT(*) FROM sys_user_role ur \
              JOIN sys_role_permission rp ON rp.role_id = ur.role_id \
              JOIN sys_permission p ON p.id = rp.permission_id \
-             WHERE ur.user_id = ? AND p.code = ? AND p.status = 1",
+             JOIN valid v ON v.id = p.id \
+             WHERE ur.user_id = ? AND p.code = ?",
         )
         .bind(self.claims.sub)
         .bind(perm)

@@ -34,6 +34,8 @@ pub struct AppState {
     pub bypass_counter: Arc<dashmap::DashMap<i64, u32>>,
     /// 浏览器终端 WS 注册表: device_id -> 终端消息发送端列表（AI 命令回显用）
     pub terminal_sinks: Arc<dashmap::DashMap<i64, Vec<mpsc::UnboundedSender<serde_json::Value>>>>,
+    /// SNMP 模板自动匹配缓存: device_id -> template_key
+    pub snmp_template_cache: Arc<crate::snmp_repo::TemplateCache>,
     /// metrics 全局广播
     pub metrics_tx: tokio::sync::broadcast::Sender<String>,
 }
@@ -50,6 +52,7 @@ impl AppState {
             ai_channels: Arc::new(dashmap::DashMap::new()),
             bypass_counter: Arc::new(dashmap::DashMap::new()),
             terminal_sinks: Arc::new(dashmap::DashMap::new()),
+            snmp_template_cache: Arc::new(crate::snmp_repo::TemplateCache::default()),
             metrics_tx,
         };
         Ok(state)

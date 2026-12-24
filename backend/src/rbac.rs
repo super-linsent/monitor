@@ -52,43 +52,77 @@ pub async fn login(
     Ok(Json(serde_json::json!({ "token": token })))
 }
 
+/// 有效权限的递归 CTE：自身未删除且 status=1，且父链全部未隐藏（父为 0 的顶级即可）。
+/// 隐藏菜单后其下按钮一并失效；隐藏单个按钮只影响该按钮。
+const VALID_PERM_CTE: &str =
+    "WITH RECURSIVE valid AS ( \
+        SELECT id FROM sys_permission WHERE parent_id=0 AND status=1 \
+        UNION ALL \
+        SELECT p.id FROM sys_permission p JOIN valid v ON p.parent_id=v.id WHERE p.status=1 \
+     ) ";
+
 /// 用户信息 + 全部权限码（前端 v-perm 依据）
 pub async fn profile(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> AppResult<Json<serde_json::Value>> {
-    let perms: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT p.code FROM sys_user_role ur \
-         JOIN sys_role_permission rp ON rp.role_id = ur.role_id \
-         JOIN sys_permission p ON p.id = rp.permission_id \
-         WHERE ur.user_id = ? AND p.status = 1",
-    )
-    .bind(auth.claims.sub)
-    .fetch_all(&state.pool)
-    .await?;
-    let perms = if auth.claims.roles.iter().any(|r| r == "admin") {
-        sqlx::query_scalar::<_, String>("SELECT code FROM sys_permission WHERE status=1")
-            .fetch_all(&state.pool).await?
+    let is_admin = auth.claims.roles.iter().any(|r| r == "admin");
+    // 管理员：取菜单管理实际生效（未删除且未隐藏）的全部权限；
+    // 非管理员：取角色已分配且当前生效的权限
+    let perms: Vec<String> = if is_admin {
+        let sql = format!(
+            "{VALID_PERM_CTE} SELECT p.code FROM sys_permission p JOIN valid v ON v.id = p.id"
+        );
+        sqlx::query_scalar(&sql).fetch_all(&state.pool).await?
     } else {
-        perms
+        let sql = format!(
+            "{VALID_PERM_CTE} \
+             SELECT DISTINCT p.code FROM sys_user_role ur \
+             JOIN sys_role_permission rp ON rp.role_id = ur.role_id \
+             JOIN sys_permission p ON p.id = rp.permission_id \
+             JOIN valid v ON v.id = p.id \
+             WHERE ur.user_id = ?"
+        );
+        sqlx::query_scalar(&sql)
+            .bind(auth.claims.sub)
+            .fetch_all(&state.pool)
+            .await?
     };
-    let menus = sqlx::query(
-        "SELECT DISTINCT p.id, p.parent_id, p.name, p.code, p.path, p.sort FROM sys_user_role ur \
-         JOIN sys_role_permission rp ON rp.role_id = ur.role_id \
-         JOIN sys_permission p ON p.id = rp.permission_id \
-         WHERE ur.user_id = ? AND p.type='menu' AND p.status=1 ORDER BY p.sort",
-    )
-    .bind(auth.claims.sub)
-    .fetch_all(&state.pool)
-    .await?;
+    // 菜单：管理员直接取菜单管理实际生效的全部菜单（避免自身权限被误改导致菜单消失）；
+    // 非管理员取角色已分配且当前生效的菜单
+    let menus = if is_admin {
+        let sql = format!(
+            "{VALID_PERM_CTE} \
+             SELECT p.id, p.parent_id, p.name, p.code, p.path, p.sort \
+             FROM sys_permission p JOIN valid v ON v.id = p.id \
+             WHERE p.type='menu' ORDER BY p.sort, p.id"
+        );
+        sqlx::query(&sql).fetch_all(&state.pool).await?
+    } else {
+        let sql = format!(
+            "{VALID_PERM_CTE} \
+             SELECT DISTINCT p.id, p.parent_id, p.name, p.code, p.path, p.sort \
+             FROM sys_user_role ur \
+             JOIN sys_role_permission rp ON rp.role_id = ur.role_id \
+             JOIN sys_permission p ON p.id = rp.permission_id \
+             JOIN valid v ON v.id = p.id \
+             WHERE ur.user_id = ? AND p.type='menu' ORDER BY p.sort, p.id"
+        );
+        sqlx::query(&sql)
+            .bind(auth.claims.sub)
+            .fetch_all(&state.pool)
+            .await?
+    };
     let menu_items: Vec<serde_json::Value> = menus
         .iter()
         .map(|r| {
             serde_json::json!({
                 "id": r.get::<i64, _>("id"),
+                "parentId": r.get::<i64, _>("parent_id"),
                 "name": r.get::<String, _>("name"),
                 "code": r.get::<String, _>("code"),
                 "path": r.get::<String, _>("path"),
+                "sort": r.get::<i32, _>("sort"),
             })
         })
         .collect();
@@ -285,6 +319,139 @@ pub async fn list_roles(
 }
 
 #[derive(Deserialize)]
+pub struct RoleInput {
+    pub name: String,
+    pub code: String,
+    #[serde(default)]
+    pub remark: String,
+    /// 新建时可同时勾选的权限 ID（可选）
+    #[serde(default)]
+    pub permission_ids: Option<Vec<i64>>,
+}
+
+/// 新建角色
+pub async fn create_role(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<RoleInput>,
+) -> AppResult<Json<serde_json::Value>> {
+    auth.require_perm(&state, "system:role").await?;
+    let name = input.name.trim();
+    let code = input.code.trim();
+    if name.is_empty() || code.is_empty() {
+        return Err(AppError::bad("角色名称与编码不能为空"));
+    }
+    if !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(AppError::bad("角色编码只能包含字母、数字、_ 和 -"));
+    }
+    let res = sqlx::query("INSERT INTO sys_role (name, code, remark) VALUES (?,?,?)")
+        .bind(name)
+        .bind(code)
+        .bind(input.remark.trim())
+        .execute(&state.pool)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("Duplicate") {
+                AppError::bad("角色编码已存在")
+            } else {
+                AppError::from(e)
+            }
+        })?;
+    let rid = res.last_insert_id() as i64;
+    for pid in input.permission_ids.unwrap_or_default() {
+        let _ = sqlx::query("INSERT IGNORE INTO sys_role_permission (role_id, permission_id) VALUES (?,?)")
+            .bind(rid).bind(pid).execute(&state.pool).await;
+    }
+    audit::log(&state, Some(auth.claims.sub), &auth.claims.username, None, None,
+        "role.create", name, serde_json::json!({"code": code}), "ok").await;
+    Ok(Json(serde_json::json!({ "id": rid })))
+}
+
+/// 更新角色（名称/编码/说明；编码改动会立即影响权限判断的 admin/operator 等内置角色，谨慎处理）
+pub async fn update_role(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+    Json(input): Json<RoleInput>,
+) -> AppResult<Json<serde_json::Value>> {
+    auth.require_perm(&state, "system:role").await?;
+    let name = input.name.trim();
+    let code = input.code.trim();
+    if name.is_empty() || code.is_empty() {
+        return Err(AppError::bad("角色名称与编码不能为空"));
+    }
+    if !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(AppError::bad("角色编码只能包含字母、数字、_ 和 -"));
+    }
+    let old_code: Option<String> = sqlx::query_scalar("SELECT code FROM sys_role WHERE id=?")
+        .bind(id).fetch_optional(&state.pool).await?;
+    let old_code = old_code.ok_or_else(|| AppError::not_found("角色不存在"))?;
+    if old_code == "admin" && code != "admin" {
+        return Err(AppError::bad("内置管理员角色的编码不可修改"));
+    }
+    if old_code == "admin" && input.permission_ids.is_some() {
+        return Err(AppError::bad("内置管理员角色的权限由菜单管理统一维护，不可直接分配"));
+    }
+    let res = sqlx::query("UPDATE sys_role SET name=?, code=?, remark=? WHERE id=?")
+        .bind(name)
+        .bind(code)
+        .bind(input.remark.trim())
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("Duplicate") {
+                AppError::bad("角色编码已存在")
+            } else {
+                AppError::from(e)
+            }
+        })?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("角色不存在"));
+    }
+    // 若同时提交了权限集合则一并覆盖（未提交则保持原权限不变）
+    if let Some(ids) = input.permission_ids {
+        let mut tx = state.pool.begin().await?;
+        sqlx::query("DELETE FROM sys_role_permission WHERE role_id=?").bind(id).execute(&mut *tx).await?;
+        for pid in ids {
+            let _ = sqlx::query("INSERT IGNORE INTO sys_role_permission (role_id, permission_id) VALUES (?,?)")
+                .bind(id).bind(pid).execute(&mut *tx).await;
+        }
+        tx.commit().await?;
+    }
+    audit::log(&state, Some(auth.claims.sub), &auth.claims.username, None, None,
+        "role.update", name, serde_json::json!({"id": id, "old_code": old_code, "code": code}), "ok").await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// 删除角色（内置 admin 不可删；有用户关联时禁止删除，避免用户权限悬空）
+pub async fn delete_role(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<serde_json::Value>> {
+    auth.require_perm(&state, "system:role").await?;
+    let code: Option<String> = sqlx::query_scalar("SELECT code FROM sys_role WHERE id=?")
+        .bind(id).fetch_optional(&state.pool).await?;
+    let code = code.ok_or_else(|| AppError::not_found("角色不存在"))?;
+    if code == "admin" {
+        return Err(AppError::bad("内置管理员角色不可删除"));
+    }
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sys_user_role WHERE role_id=?")
+        .bind(id).fetch_one(&state.pool).await?;
+    if users > 0 {
+        return Err(AppError::bad(format!("仍有 {users} 个用户关联该角色，请先调整用户角色后再删除")));
+    }
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM sys_role_permission WHERE role_id=?").bind(id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM sys_role WHERE id=?").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    audit::log(&state, Some(auth.claims.sub), &auth.claims.username, None, None,
+        "role.delete", &code, serde_json::json!({"id": id}), "ok").await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
 pub struct RolePermInput {
     pub permission_ids: Vec<i64>,
 }
@@ -296,6 +463,14 @@ pub async fn assign_role_perms(
     Json(input): Json<RolePermInput>,
 ) -> AppResult<Json<serde_json::Value>> {
     auth.require_perm(&state, "system:role").await?;
+    let role_code: Option<String> = sqlx::query_scalar("SELECT code FROM sys_role WHERE id=?")
+        .bind(role_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    let role_code = role_code.ok_or_else(|| AppError::not_found("角色不存在"))?;
+    if role_code == "admin" {
+        return Err(AppError::bad("内置管理员角色的权限由菜单管理统一维护，不可直接分配"));
+    }
     let mut tx = state.pool.begin().await?;
     sqlx::query("DELETE FROM sys_role_permission WHERE role_id=?").bind(role_id)
         .execute(&mut *tx).await?;
@@ -314,11 +489,13 @@ pub async fn permission_tree(
     auth: AuthUser,
 ) -> AppResult<Json<serde_json::Value>> {
     auth.require_perm(&state, "system:role").await?;
-    let rows = sqlx::query(
-        "SELECT id, parent_id, name, code, type, sort FROM sys_permission WHERE status=1 ORDER BY sort, id",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    // 仅返回当前生效的权限（隐藏的菜单/按钮、以及隐藏菜单下的按钮都不返回，因而无法分配）
+    let sql = format!(
+        "{VALID_PERM_CTE} \
+         SELECT p.id, p.parent_id, p.name, p.code, p.type, p.sort \
+         FROM sys_permission p JOIN valid v ON v.id = p.id ORDER BY p.sort, p.id"
+    );
+    let rows = sqlx::query(&sql).fetch_all(&state.pool).await?;
     let items: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {

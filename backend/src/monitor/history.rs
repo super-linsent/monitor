@@ -19,6 +19,9 @@ pub struct Sample {
     pub disk_usage: Vec<DiskUsage>,
     pub uptime_secs: u64,
     pub os_pretty: String,
+    /// 当前模板不支持的指标名（如 ["cpu","memory","load"]），前端显示「—」而非 0
+    #[serde(default)]
+    pub unsupported: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

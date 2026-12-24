@@ -99,34 +99,31 @@ pub async fn probe(
 async fn probe_snmp(state: &AppState, device_id: i64, name: &str, host: &str, snmp_port: i32) -> ProbeResult {
     let status;
     let message;
-    let comm: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT snmp_community_enc FROM device WHERE id=?")
-        .bind(device_id)
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten();
-    match comm {
-        None => {
+    match crate::snmp::load_device_snmp_auth(&state.pool, &state.cfg.crypto.master_key, device_id).await {
+        Err(e) => {
             status = "unknown";
-            message = "未配置 SNMP community，请在设备管理中配置".to_string();
+            message = e;
         }
-        Some(enc) => match crate::crypto::decrypt(&state.cfg.crypto.master_key, &enc) {
-            Err(e) => {
-                status = "unknown";
-                message = format!("community 解密失败: {e}");
-            }
-            Ok(community) => match crate::snmp::quick_probe(host, snmp_port.max(1).min(65535) as u16, &community).await {
+        Ok(None) => {
+            status = "unknown";
+            message = "未配置 SNMP 认证参数（v2c community 或 v3 用户名），请在设备管理中配置".to_string();
+        }
+        Ok(Some(auth)) => {
+            match crate::snmp::quick_probe(host, snmp_port.max(1).min(65535) as u16, &auth).await {
                 Ok(descr) => {
                     status = "online";
-                    message = if descr.is_empty() { "SNMP 响应正常".to_string() } else { format!("SNMP 响应正常（{descr}）") };
+                    message = if descr.is_empty() || descr == "SNMP 可达" {
+                        "SNMP 响应正常".to_string()
+                    } else {
+                        format!("SNMP 响应正常（{descr}）")
+                    };
                 }
                 Err(m) => {
                     status = "offline";
                     message = m;
                 }
-            },
-        },
+            }
+        }
     }
     ProbeResult {
         device_id,

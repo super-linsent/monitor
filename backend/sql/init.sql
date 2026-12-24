@@ -56,13 +56,35 @@ CREATE TABLE IF NOT EXISTS device (
   os_manual TINYINT NOT NULL DEFAULT 0,
   collect_mode VARCHAR(16) NOT NULL DEFAULT 'ssh', -- ssh | snmp（SNMP 采集无需 SSH 凭据）
   snmp_port INT NOT NULL DEFAULT 161,
-  snmp_community_enc VARBINARY(512),               -- SNMP community，AES-256-GCM 加密存储
+  snmp_community_enc VARBINARY(512),               -- SNMP v2c community，AES-256-GCM 加密存储
+  snmp_version VARCHAR(8) NOT NULL DEFAULT 'v2c',  -- SNMP 版本：v2c | v3
+  snmp_v3_username VARCHAR(64) NULL,               -- SNMP v3 用户名
+  snmp_v3_level VARCHAR(16) NULL,                  -- noAuthNoPriv | authNoPriv | authPriv
+  snmp_v3_auth_protocol VARCHAR(16) NULL,          -- MD5 | SHA1 | SHA224 | SHA256 | SHA384 | SHA512
+  snmp_v3_auth_pass_enc VARBINARY(512) NULL,       -- SNMP v3 认证密码（AES-256-GCM 加密）
+  snmp_v3_priv_protocol VARCHAR(16) NULL,          -- DES | AES128 | AES192 | AES256
+  snmp_v3_priv_pass_enc VARBINARY(512) NULL,       -- SNMP v3 加密密码（AES-256-GCM 加密）
+  snmp_template_id BIGINT NULL,                     -- 关联 OID 模板（空则按 sysObjectID 自动匹配）
   remark VARCHAR(500) DEFAULT '',
   status VARCHAR(16) NOT NULL DEFAULT 'unknown',   -- online|offline|auth_failed|unknown
   created_by BIGINT,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   KEY idx_group (group_name), KEY idx_status (status)
+) ENGINE=InnoDB;
+
+-- SNMP OID 模板（逻辑指标 → 候选 OID 映射；内置模板由后端启动时 ensure_builtin_templates 写入）
+CREATE TABLE IF NOT EXISTS snmp_template (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  template_key VARCHAR(64) NOT NULL UNIQUE,        -- 如 linux-net-snmp / windows / cisco / huawei / h3c / generic
+  name VARCHAR(128) NOT NULL,
+  match_prefixes TEXT,                              -- JSON 数组：sysObjectID 前缀
+  sys_descr_keywords TEXT,                          -- JSON 数组：sysDescr 关键字（小写）
+  metrics_json MEDIUMTEXT NOT NULL,                 -- JSON 对象：指标名 → {collector,agg,scale,storage_types,candidates[]}
+  remark VARCHAR(500) DEFAULT '',
+  is_builtin TINYINT NOT NULL DEFAULT 0,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
 -- SSH 凭据（密文存储，永不回传明文）
@@ -145,6 +167,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
   KEY idx_time (created_at), KEY idx_dev (device_id), KEY idx_session (session_id)
 ) ENGINE=InnoDB;
 
+-- ---------- 系统设置（外观设置键值：站点名称 / 登录页标题 / 主题配色） ----------
+CREATE TABLE IF NOT EXISTS sys_setting (
+  k VARCHAR(64) PRIMARY KEY,
+  v VARCHAR(512) NOT NULL DEFAULT '',
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
 -- ============================================================
 -- 种子数据
 -- ============================================================
@@ -200,3 +229,11 @@ WHERE code IN ('dashboard','device','monitor','network','ai','audit',
 
 -- AI 全局配置占位行
 INSERT INTO ai_config (id) VALUES (1) ON DUPLICATE KEY UPDATE id=id;
+
+-- 外观设置默认值（INSERT IGNORE：已存在则保留用户修改值）
+INSERT IGNORE INTO sys_setting (k, v) VALUES
+ ('site_name','澜森特监控系统'),
+ ('login_title','澜森特设备监控系统'),
+ ('theme_primary','#409eff'),
+ ('aside_bg','#1f2d3d'),
+ ('aside_text','#bfcbd9');
